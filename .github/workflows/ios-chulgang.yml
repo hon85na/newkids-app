@@ -46,14 +46,39 @@ jobs:
                 path: Chulgang/Chulgang.entitlements
                 properties:
                   com.apple.developer.associated-domains: ["applinks:chulgang.kr"]
+                  aps-environment: production
           EOF1
           cat > cg/Chulgang/ChulgangApp.swift <<'EOF2'
           // 출강 iOS 앱 — https://chulgang.kr 을 앱 화면으로 열고, 앱 기능(당겨서 새로고침·공유·오프라인 안내·외부 링크 분리·전화/메일 연결)을 더한다.
           import SwiftUI
           import WebKit
+          import UserNotifications
+
+          final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+              func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+                  UNUserNotificationCenter.current().delegate = self
+                  UNUserNotificationCenter.current().getNotificationSettings { s in
+                      if s.authorizationStatus == .authorized { DispatchQueue.main.async { application.registerForRemoteNotifications() } }
+                  }
+                  return true
+              }
+              func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+                  Shared.token = deviceToken.map { String(format: "%02x", $0) }.joined()
+                  Shared.pushToken()
+              }
+              func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {}
+              func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+                  completionHandler([.banner, .sound, .list])
+              }
+              func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+                  if let s = response.notification.request.content.userInfo["url"] as? String, let u = URL(string: s) { DispatchQueue.main.async { Shared.open(u) } }
+                  completionHandler()
+              }
+          }
 
           @main
           struct ChulgangApp: App {
+              @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
               var body: some Scene {
                   WindowGroup {
                       ChulgangView().ignoresSafeArea(.container, edges: .bottom)
@@ -68,6 +93,19 @@ jobs:
           enum Shared {
               static weak var web: WKWebView?
               static var pending: URL?
+              static var token: String?
+              static func pushToken() {   // 알림 주소(기기 토큰)를 로그인된 웹 화면에 넘겨 서버에 등록하게 한다
+                  guard let t = token else { return }
+                  DispatchQueue.main.async { web?.evaluateJavaScript("window.cgIosToken&&window.cgIosToken('\(t)')", completionHandler: nil) }
+              }
+              static func askPush() {
+                  UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { ok, _ in
+                      DispatchQueue.main.async {
+                          if ok { UIApplication.shared.registerForRemoteNotifications() }
+                          else { web?.evaluateJavaScript("window.cgIosDenied&&window.cgIosDenied()", completionHandler: nil) }
+                      }
+                  }
+              }
               static func open(_ u: URL) {
                   guard u.host == "chulgang.kr" else { return }
                   if let w = web { w.load(URLRequest(url: u)) } else { pending = u }
@@ -80,6 +118,7 @@ jobs:
                   let cfg = WKWebViewConfiguration()
                   cfg.websiteDataStore = .default()          // 로그인 유지
                   cfg.allowsInlineMediaPlayback = true
+                  cfg.userContentController.add(context.coordinator, name: "cgpush")   // 웹의 「알림 켜기」 버튼이 부른다
                   let wv = WKWebView(frame: .zero, configuration: cfg)
                   wv.navigationDelegate = context.coordinator
                   wv.uiDelegate = context.coordinator
@@ -97,8 +136,12 @@ jobs:
               func updateUIView(_ uiView: WKWebView, context: Context) {}
           }
 
-          final class Coord: NSObject, WKNavigationDelegate, WKUIDelegate {
+          final class Coord: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
               weak var web: WKWebView?
+              func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+                  if message.name == "cgpush" { Shared.askPush() }
+              }
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { Shared.pushToken() }
               @objc func refresh(_ rc: UIRefreshControl) { web?.reload(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { rc.endRefreshing() } }
 
               func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -176,7 +219,7 @@ jobs:
           fi
       - name: 앱 연결 권한 확인
         run: |
-          codesign -d --entitlements :- "$RUNNER_TEMP/App.xcarchive/Products/Applications/Chulgang.app" 2>/dev/null | grep -A3 associated-domains || echo "NO_ASSOCIATED_DOMAINS_IN_ARCHIVE"
+          codesign -d --entitlements :- "$RUNNER_TEMP/App.xcarchive/Products/Applications/Chulgang.app" 2>/dev/null | grep -A6 -E "associated-domains|aps-environment" || echo "NO_ENTITLEMENTS_IN_ARCHIVE"
       - name: TestFlight 업로드
         run: |
           cat > $RUNNER_TEMP/ExportOptions.plist <<'PL'
